@@ -10,10 +10,10 @@ license = "Apache-2.0"
 edition = "2021"
 
 [features]
-no-entrypoint = []
-program = []
+no-entrypoint = ["serum_dex/no-entrypoint"]
+program = ["serum_dex/program", "serum_dex/no-entrypoint"]
 default = ["program"]
-client = []
+client = ["serum_dex/client"]
 devnet = []
 testnet = []
 
@@ -27,6 +27,10 @@ solana-system-interface = { version = "=3.0.0", features = ["bincode"] }
 spl-token = { version = "9.0.0", features = ["no-entrypoint"] }
 spl-associated-token-account = { version = "8.0.0", features = [
     "no-entrypoint",
+] }
+serum_dex = { version = "0.5.10", git = "https://github.com/developerNoman/openbook-dex", features = [
+    "no-entrypoint",
+    "program",
 ] }
 solana-security-txt = "1.1.1"
 serde_json = { version = "1.0.56" }
