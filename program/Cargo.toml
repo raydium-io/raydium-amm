@@ -22,7 +22,7 @@ name = "raydium_amm"
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
-solana-program = "=3.0.0"
+solana-program = "3.0.0"
 solana-system-interface = { version = "=3.0.0", features = ["bincode"] }
 spl-token = { version = "9.0.0", features = ["no-entrypoint"] }
 spl-associated-token-account = { version = "8.0.0", features = [
