@@ -5,13 +5,7 @@
 #![allow(clippy::manual_range_contains)]
 
 use crate::{error::AmmError, state::AmmInfo};
-use num_traits::CheckedDiv;
-use serum_dex::{
-    matching::Side,
-    state::{EventView, MarketState, OpenOrders, ToAlignedBytes},
-};
-use solana_program::{account_info::AccountInfo, log::sol_log_compute_units, msg};
-use std::{cmp::Eq, convert::identity, convert::TryInto};
+use std::{cmp::Eq, convert::TryInto};
 use uint::construct_uint;
 
 construct_uint! {
@@ -129,7 +123,7 @@ impl Calculator {
     }
 
     pub fn ceil_lot(val: u64, lot_size: u64) -> u64 {
-        let unit: u128 = (val as u128).checked_ceil_div(lot_size as u128).unwrap().0;
+        let unit: u128 = (val as u128).checked_ceil_div(lot_size as u128).unwrap();
         let ret: u64 = Self::to_u64(unit).unwrap().checked_mul(lot_size).unwrap();
         ret
     }
@@ -241,85 +235,6 @@ impl Calculator {
         ret
     }
 
-    pub fn calc_exact_vault_in_serum<'a>(
-        open_orders: &'a OpenOrders,
-        market_state: &'a Box<MarketState>,
-        event_q_account: &'a AccountInfo,
-        amm_open_account: &'a AccountInfo,
-    ) -> Result<(u64, u64), AmmError> {
-        let event_q = market_state.load_event_queue_mut(event_q_account).unwrap();
-        let mut native_pc_total = open_orders.native_pc_total;
-        let mut native_coin_total = open_orders.native_coin_total;
-        msg!("calc_exact len:{}", event_q.len());
-        sol_log_compute_units();
-        for event in event_q.iter() {
-            if identity(event.owner) != (*amm_open_account.key).to_aligned_bytes() {
-                continue;
-            }
-            // msg!("{:?}", event.as_view().unwrap());
-            match event.as_view().unwrap() {
-                EventView::Fill {
-                    side,
-                    maker,
-                    native_qty_paid,
-                    native_qty_received,
-                    native_fee_or_rebate: _,
-                    fee_tier: _,
-                    order_id: _,
-                    owner: _,
-                    owner_slot: _,
-                    client_order_id: _,
-                } => {
-                    match side {
-                        Side::Bid if maker => {
-                            native_pc_total -= native_qty_paid;
-                            native_coin_total += native_qty_received;
-                        }
-                        Side::Ask if maker => {
-                            native_coin_total -= native_qty_paid;
-                            native_pc_total += native_qty_received;
-                        }
-                        _ => (),
-                    };
-                }
-                _ => {
-                    continue;
-                }
-            }
-        }
-        sol_log_compute_units();
-        Ok((native_pc_total, native_coin_total))
-    }
-
-    pub fn calc_total_without_take_pnl<'a>(
-        pc_amount: u64,
-        coin_amount: u64,
-        open_orders: &'a OpenOrders,
-        amm: &'a AmmInfo,
-        market_state: &'a Box<MarketState>,
-        event_q_account: &'a AccountInfo,
-        amm_open_account: &'a AccountInfo,
-    ) -> Result<(u64, u64), AmmError> {
-        let (pc_total_in_serum, coin_total_in_serum) = Self::calc_exact_vault_in_serum(
-            open_orders,
-            market_state,
-            event_q_account,
-            amm_open_account,
-        )?;
-
-        let total_pc_without_take_pnl = pc_amount
-            .checked_add(pc_total_in_serum)
-            .ok_or(AmmError::CheckedAddOverflow)?
-            .checked_sub(amm.state_data.need_take_pnl_pc)
-            .ok_or(AmmError::CheckedSubOverflow)?;
-        let total_coin_without_take_pnl = coin_amount
-            .checked_add(coin_total_in_serum)
-            .ok_or(AmmError::CheckedAddOverflow)?
-            .checked_sub(amm.state_data.need_take_pnl_coin)
-            .ok_or(AmmError::CheckedSubOverflow)?;
-        Ok((total_pc_without_take_pnl, total_coin_without_take_pnl))
-    }
-
     pub fn calc_total_without_take_pnl_no_orderbook<'a>(
         pc_amount: u64,
         coin_amount: u64,
@@ -429,7 +344,6 @@ impl Calculator {
                     .unwrap()
                     .checked_ceil_div(denominator)
                     .unwrap()
-                    .0;
             }
             SwapDirection::PC2Coin => {
                 // (x + delta_x) * (y + delta_y) = x * y
@@ -447,7 +361,6 @@ impl Calculator {
                     .unwrap()
                     .checked_ceil_div(denominator)
                     .unwrap()
-                    .0;
             }
         }
         return amount_in;
@@ -482,7 +395,6 @@ impl InvariantToken {
                 .unwrap()
                 .checked_ceil_div(self.token_coin.into())
                 .unwrap()
-                .0
                 .as_u64()
         })
     }
@@ -506,7 +418,6 @@ impl InvariantToken {
                 .unwrap()
                 .checked_ceil_div(self.token_pc.into())
                 .unwrap()
-                .0
                 .as_u64()
         })
     }
@@ -539,7 +450,6 @@ impl InvariantPool {
                 .unwrap()
                 .checked_ceil_div(self.token_total.into())
                 .unwrap()
-                .0
                 .as_u64()
         })
     }
@@ -562,95 +472,34 @@ impl InvariantPool {
                 .unwrap()
                 .checked_ceil_div(self.token_total.into())
                 .unwrap()
-                .0
                 .as_u64()
         })
     }
 }
 
-/// Perform a division that does not truncate value from either side, returning
-/// the (quotient, divisor) as a tuple
-///
-/// When dividing integers, we are often left with a remainder, which can
-/// cause information to be lost.  By checking for a remainder, adjusting
-/// the quotient, and recalculating the divisor, this provides the most fair
-/// calculation.
-///
-/// For example, 400 / 32 = 12, with a remainder cutting off 0.5 of amount.
-/// If we simply ceiling the quotient to 13, then we're saying 400 / 32 = 13, which
-/// also cuts off value.  To improve this result, we calculate the other way
-/// around and again check for a remainder: 400 / 13 = 30, with a remainder of
-/// 0.77, and we ceiling that value again.  This gives us a final calculation
-/// of 400 / 31 = 13, which provides a ceiling calculation without cutting off
-/// more value than needed.
-///
-/// This calculation fails if the divisor is larger than the dividend, to avoid
-/// having a result like: 1 / 1000 = 1.
 pub trait CheckedCeilDiv: Sized {
     /// Perform ceiling division
-    fn checked_ceil_div(&self, rhs: Self) -> Option<(Self, Self)>;
+    fn checked_ceil_div(&self, rhs: Self) -> Option<Self>;
 }
 
 impl CheckedCeilDiv for u128 {
-    fn checked_ceil_div(&self, mut rhs: Self) -> Option<(Self, Self)> {
-        let mut quotient = self.checked_div(&rhs)?;
-        // Avoid dividing a small number by a big one and returning 1, and instead
-        // fail.
-        if quotient == 0 {
-            // return None;
-            if self.checked_mul(2 as u128)? >= rhs {
-                return Some((1, 0));
-            } else {
-                return Some((0, 0));
-            }
-        }
-
-        // Ceiling the destination amount if there's any remainder, which will
-        // almost always be the case.
+    fn checked_ceil_div(&self, rhs: Self) -> Option<Self> {
+        let mut quotient = self.checked_div(rhs)?;
         let remainder = self.checked_rem(rhs)?;
-        if remainder > 0 {
+        if remainder != 0 {
             quotient = quotient.checked_add(1)?;
-            // calculate the minimum amount needed to get the dividend amount to
-            // avoid truncating too much
-            rhs = self.checked_div(&quotient)?;
-            let remainder = self.checked_rem(quotient)?;
-            if remainder > 0 {
-                rhs = rhs.checked_add(1)?;
-            }
         }
-        Some((quotient, rhs))
+        Some(quotient)
     }
 }
 
 impl CheckedCeilDiv for U128 {
-    fn checked_ceil_div(&self, mut rhs: Self) -> Option<(Self, Self)> {
+    fn checked_ceil_div(&self, rhs: Self) -> Option<Self> {
         let mut quotient = self.checked_div(rhs)?;
-        // Avoid dividing a small number by a big one and returning 1, and instead
-        // fail.
-        let zero = U128::from(0);
-        let one = U128::from(1);
-        if quotient.is_zero() {
-            // return None;
-            if self.checked_mul(U128::from(2))? >= rhs {
-                return Some((one, zero));
-            } else {
-                return Some((zero, zero));
-            }
-        }
-
-        // Ceiling the destination amount if there's any remainder, which will
-        // almost always be the case.
         let remainder = self.checked_rem(rhs)?;
-        if remainder > zero {
-            quotient = quotient.checked_add(one)?;
-            // calculate the minimum amount needed to get the dividend amount to
-            // avoid truncating too much
-            rhs = self.checked_div(quotient)?;
-            let remainder = self.checked_rem(quotient)?;
-            if remainder > zero {
-                rhs = rhs.checked_add(one)?;
-            }
+        if remainder != U128::zero() {
+            quotient = quotient.checked_add(U128::one())?;
         }
-        Some((quotient, rhs))
+        Some(quotient)
     }
 }
