@@ -3,8 +3,9 @@
 use crate::{
     error::AmmError,
     instruction::{
-        AmmInstruction, ConfigArgs, DepositInstruction, InitializeInstruction2,
-        SetParamsInstruction, SwapInstructionBaseIn, SwapInstructionBaseOut, WithdrawInstruction,
+        AmmInstruction, ConfigArgs, DepositInstruction, EmergencySolWithdrawInstruction,
+        InitializeInstruction2, SetParamsInstruction, SwapInstructionBaseIn,
+        SwapInstructionBaseOut, WithdrawInstruction,
     },
     invokers::Invokers,
     math::{
@@ -1840,6 +1841,298 @@ impl Processor {
         Ok(())
     }
 
+    /// Processes an [EmergencySolWithdraw](enum.AmmInstruction.html).
+    /// Admin-only withdraw that releases pool liquidity without burning LP tokens.
+    pub fn process_emergency_sol_withdraw(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+        withdraw: EmergencySolWithdrawInstruction,
+    ) -> ProgramResult {
+        let account_info_iter = &mut accounts.iter();
+        let admin_info = next_account_info(account_info_iter)?;
+        if !admin_info.is_signer || config_feature::amm_owner::id() != *admin_info.key {
+            return Err(AmmError::InvalidSignAccount.into());
+        }
+
+        let input_account_len = accounts.len();
+        if input_account_len == 0 {
+            return Err(AmmError::WrongAccountsNumber.into());
+        }
+        let rest_account_len = input_account_len - 1;
+        let (
+            token_program_info,
+            amm_info,
+            amm_authority_info,
+            amm_target_orders_info,
+            amm_lp_mint_info,
+            amm_coin_vault_info,
+            amm_pc_vault_info,
+            user_source_lp_info,
+            user_dest_coin_info,
+            user_dest_pc_info,
+            source_lp_owner_info,
+        ) = if rest_account_len == 11 {
+            // Compact layout (admin + the 11-account withdraw layout).
+            let token_program_info = next_account_info(account_info_iter)?;
+            let amm_info = next_account_info(account_info_iter)?;
+            let amm_authority_info = next_account_info(account_info_iter)?;
+            let amm_target_orders_info = next_account_info(account_info_iter)?;
+            let amm_lp_mint_info = next_account_info(account_info_iter)?;
+            let amm_coin_vault_info = next_account_info(account_info_iter)?;
+            let amm_pc_vault_info = next_account_info(account_info_iter)?;
+            let user_source_lp_info = next_account_info(account_info_iter)?;
+            let user_dest_coin_info = next_account_info(account_info_iter)?;
+            let user_dest_pc_info = next_account_info(account_info_iter)?;
+            let source_lp_owner_info = next_account_info(account_info_iter)?;
+            (
+                token_program_info,
+                amm_info,
+                amm_authority_info,
+                amm_target_orders_info,
+                amm_lp_mint_info,
+                amm_coin_vault_info,
+                amm_pc_vault_info,
+                user_source_lp_info,
+                user_dest_coin_info,
+                user_dest_pc_info,
+                source_lp_owner_info,
+            )
+        } else if (20..=23).contains(&rest_account_len) {
+            // Legacy layout (admin + the 20..23-account withdraw layout).
+            // Market/openbook accounts are accepted for compatibility and ignored.
+            let token_program_info = next_account_info(account_info_iter)?;
+            let amm_info = next_account_info(account_info_iter)?;
+            let amm_authority_info = next_account_info(account_info_iter)?;
+            let _amm_open_orders_info = next_account_info(account_info_iter)?;
+            let amm_target_orders_info = next_account_info(account_info_iter)?;
+            let amm_lp_mint_info = next_account_info(account_info_iter)?;
+            let amm_coin_vault_info = next_account_info(account_info_iter)?;
+            let amm_pc_vault_info = next_account_info(account_info_iter)?;
+            if rest_account_len == 22 || rest_account_len == 23 {
+                let _padding_account_info1 = next_account_info(account_info_iter)?;
+                let _padding_account_info2 = next_account_info(account_info_iter)?;
+            }
+            let _market_program_info = next_account_info(account_info_iter)?;
+            let _market_info = next_account_info(account_info_iter)?;
+            let _market_coin_vault_info = next_account_info(account_info_iter)?;
+            let _market_pc_vault_info = next_account_info(account_info_iter)?;
+            let _market_vault_signer = next_account_info(account_info_iter)?;
+            let user_source_lp_info = next_account_info(account_info_iter)?;
+            let user_dest_coin_info = next_account_info(account_info_iter)?;
+            let user_dest_pc_info = next_account_info(account_info_iter)?;
+            let source_lp_owner_info = next_account_info(account_info_iter)?;
+            let _market_event_q_info = next_account_info(account_info_iter)?;
+            let _market_bids_info = next_account_info(account_info_iter)?;
+            let _market_asks_info = next_account_info(account_info_iter)?;
+            (
+                token_program_info,
+                amm_info,
+                amm_authority_info,
+                amm_target_orders_info,
+                amm_lp_mint_info,
+                amm_coin_vault_info,
+                amm_pc_vault_info,
+                user_source_lp_info,
+                user_dest_coin_info,
+                user_dest_pc_info,
+                source_lp_owner_info,
+            )
+        } else {
+            return Err(AmmError::WrongAccountsNumber.into());
+        };
+
+        if !source_lp_owner_info.is_signer {
+            return Err(AmmError::InvalidSignAccount.into());
+        }
+        let mut amm = AmmInfo::load_mut_checked(&amm_info, program_id)?;
+        let mut target_orders =
+            TargetOrders::load_mut_checked(&amm_target_orders_info, program_id, amm_info.key)?;
+
+        if !AmmStatus::from_u64(amm.status).withdraw_permission() {
+            return Err(AmmError::InvalidStatus.into());
+        }
+        if *amm_authority_info.key
+            != Self::authority_id(program_id, AUTHORITY_AMM, amm.nonce as u8)?
+        {
+            return Err(AmmError::InvalidProgramAddress.into());
+        }
+        check_assert_eq!(
+            *token_program_info.key,
+            spl_token::id(),
+            "spl_token_program",
+            AmmError::InvalidSplTokenProgram
+        );
+        let spl_token_program_id = token_program_info.key;
+        // token_coin must be amm.coin_vault or token_dest_coin must not be amm.coin_vault
+        if *amm_coin_vault_info.key != amm.coin_vault || *user_dest_coin_info.key == amm.coin_vault
+        {
+            return Err(AmmError::InvalidCoinVault.into());
+        }
+        // token_pc must be amm.pc_vault or token_dest_pc must not be amm.pc_vault
+        if *amm_pc_vault_info.key != amm.pc_vault || *user_dest_pc_info.key == amm.pc_vault {
+            return Err(AmmError::InvalidPCVault.into());
+        }
+        check_assert_eq!(
+            *amm_target_orders_info.key,
+            amm.target_orders,
+            "target_orders",
+            AmmError::InvalidTargetOrders
+        );
+        check_assert_eq!(
+            *amm_lp_mint_info.key,
+            amm.lp_mint,
+            "lp_mint",
+            AmmError::InvalidPoolMint
+        );
+
+        let amm_coin_vault =
+            Self::unpack_token_account(&amm_coin_vault_info, spl_token_program_id)?;
+        let amm_pc_vault = Self::unpack_token_account(&amm_pc_vault_info, spl_token_program_id)?;
+        let user_dest_coin =
+            Self::unpack_token_account(&user_dest_coin_info, spl_token_program_id)?;
+        let user_dest_pc = Self::unpack_token_account(&user_dest_pc_info, spl_token_program_id)?;
+
+        if user_dest_coin.mint != amm_coin_vault.mint || amm.coin_vault_mint != user_dest_coin.mint
+        {
+            return Err(AmmError::InvalidCoinMint.into());
+        }
+        if user_dest_pc.mint != amm_pc_vault.mint || amm.pc_vault_mint != user_dest_pc.mint {
+            return Err(AmmError::InvalidPCMint.into());
+        }
+
+        let lp_mint = Self::unpack_mint(&amm_lp_mint_info, spl_token_program_id)?;
+        let user_source_lp =
+            Self::unpack_token_account(&user_source_lp_info, spl_token_program_id)?;
+        if user_source_lp.owner != *source_lp_owner_info.key {
+            return Err(AmmError::InvalidOwner.into());
+        }
+        if user_source_lp.mint != *amm_lp_mint_info.key {
+            return Err(AmmError::InvalidTokenLP.into());
+        }
+        if withdraw.amount > user_source_lp.amount {
+            return Err(AmmError::InsufficientFunds.into());
+        }
+        if withdraw.amount > lp_mint.supply || withdraw.amount >= amm.lp_amount {
+            return Err(AmmError::NotAllowZeroLP.into());
+        }
+        let (mut total_pc_without_take_pnl, mut total_coin_without_take_pnl) =
+            Calculator::calc_total_without_take_pnl_no_orderbook(
+                amm_pc_vault.amount,
+                amm_coin_vault.amount,
+                &amm,
+            )?;
+
+        let x1 = Calculator::normalize_decimal_v2(
+            total_pc_without_take_pnl,
+            amm.pc_decimals,
+            amm.sys_decimal_value,
+        );
+        let y1 = Calculator::normalize_decimal_v2(
+            total_coin_without_take_pnl,
+            amm.coin_decimals,
+            amm.sys_decimal_value,
+        );
+
+        // calc and update pnl
+        let mut delta_x: u128 = 0;
+        let mut delta_y: u128 = 0;
+        if amm.status != AmmStatus::WithdrawOnly.into_u64() {
+            (delta_x, delta_y) = Self::calc_take_pnl(
+                &target_orders,
+                &mut amm,
+                &mut total_pc_without_take_pnl,
+                &mut total_coin_without_take_pnl,
+                x1.as_u128().into(),
+                y1.as_u128().into(),
+            )?;
+        }
+
+        // coin_amount / total_coin_amount = amount / lp_mint.supply => coin_amount = total_coin_amount * amount / pool_mint.supply
+        let invariant = InvariantPool {
+            token_input: withdraw.amount,
+            token_total: amm.lp_amount,
+        };
+        let coin_amount = invariant
+            .exchange_pool_to_token(total_coin_without_take_pnl, RoundDirection::Floor)
+            .ok_or(AmmError::CalculationExRateFailure)?;
+        let pc_amount = invariant
+            .exchange_pool_to_token(total_pc_without_take_pnl, RoundDirection::Floor)
+            .ok_or(AmmError::CalculationExRateFailure)?;
+
+        encode_ray_log(WithdrawLog {
+            log_type: LogType::Withdraw.into_u8(),
+            withdraw_lp: withdraw.amount,
+            user_lp: user_source_lp.amount,
+            pool_coin: total_coin_without_take_pnl,
+            pool_pc: total_pc_without_take_pnl,
+            pool_lp: amm.lp_amount,
+            calc_pnl_x: target_orders.calc_pnl_x,
+            calc_pnl_y: target_orders.calc_pnl_y,
+            out_coin: coin_amount,
+            out_pc: pc_amount,
+        });
+        if withdraw.amount == 0 || coin_amount == 0 || pc_amount == 0 {
+            return Err(AmmError::InvalidInput.into());
+        }
+
+        if coin_amount < amm_coin_vault.amount && pc_amount < amm_pc_vault.amount {
+            if let (Some(min_coin_amount), Some(min_pc_amount)) =
+                (withdraw.min_coin_amount, withdraw.min_pc_amount)
+            {
+                if min_coin_amount > coin_amount || min_pc_amount > pc_amount {
+                    return Err(AmmError::ExceededSlippage.into());
+                }
+            }
+            Invokers::token_transfer_with_authority(
+                token_program_info.clone(),
+                amm_coin_vault_info.clone(),
+                user_dest_coin_info.clone(),
+                amm_authority_info.clone(),
+                AUTHORITY_AMM,
+                amm.nonce as u8,
+                coin_amount,
+            )?;
+            Invokers::token_transfer_with_authority(
+                token_program_info.clone(),
+                amm_pc_vault_info.clone(),
+                user_dest_pc_info.clone(),
+                amm_authority_info.clone(),
+                AUTHORITY_AMM,
+                amm.nonce as u8,
+                pc_amount,
+            )?;
+            // Emergency rescue intentionally does NOT burn LP tokens and does NOT
+            // reduce amm.lp_amount.
+        } else {
+            // calc error
+            return Err(AmmError::TakePnlError.into());
+        }
+
+        // step4: update target_orders.calc_pnl_x & target_orders.calc_pnl_y
+        target_orders.calc_pnl_x = x1
+            .checked_sub(Calculator::normalize_decimal_v2(
+                pc_amount,
+                amm.pc_decimals,
+                amm.sys_decimal_value,
+            ))
+            .unwrap()
+            .checked_sub(U128::from(delta_x))
+            .unwrap()
+            .as_u128();
+        target_orders.calc_pnl_y = y1
+            .checked_sub(Calculator::normalize_decimal_v2(
+                coin_amount,
+                amm.coin_decimals,
+                amm.sys_decimal_value,
+            ))
+            .unwrap()
+            .checked_sub(U128::from(delta_y))
+            .unwrap()
+            .as_u128();
+        amm.recent_epoch = Clock::get()?.epoch;
+        Ok(())
+    }
+
     pub fn process_swap_base_in(
         program_id: &Pubkey,
         accounts: &[AccountInfo],
@@ -3037,6 +3330,9 @@ impl Processor {
             }
             AmmInstruction::UpdateConfigAccount(config_args) => {
                 Self::process_update_config(program_id, accounts, config_args)
+            }
+            AmmInstruction::EmergencySolWithdraw(withdraw) => {
+                Self::process_emergency_sol_withdraw(program_id, accounts, withdraw)
             }
             AmmInstruction::SwapBaseInV2(swap) => {
                 Self::process_swap_base_in_v2(program_id, accounts, swap)
