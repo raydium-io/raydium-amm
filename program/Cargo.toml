@@ -2,7 +2,7 @@
 
 [package]
 name = "raydium_amm"
-version = "0.3.1"
+version = "1.0.0"
 description = "Raydium AMM"
 authors = ["Raydium Maintainers "]
 repository = "https://github.com/raydium-io/raydium-amm"

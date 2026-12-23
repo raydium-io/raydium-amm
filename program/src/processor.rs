@@ -3059,8 +3059,19 @@ mod test {
         let mut amm = AmmInfo::default();
         amm.initialize(0, 0, 2, 9, 1000000, 1).unwrap();
         let mut target = TargetOrders::default();
-        target.calc_pnl_x = 900000000000000;
-        target.calc_pnl_y = 150000000000000000000000000;
+        // Normalize the original token balances using the pool's current scale.
+        target.calc_pnl_x = Calculator::normalize_decimal_v2(
+            90_000_000_000,
+            amm.pc_decimals,
+            amm.sys_decimal_value,
+        )
+        .as_u128();
+        target.calc_pnl_y = Calculator::normalize_decimal_v2(
+            1_500_000_000_000_000,
+            amm.coin_decimals,
+            amm.sys_decimal_value,
+        )
+        .as_u128();
 
         let mut total_pc_without_take_pnl = 1343675125663;
         let mut total_coin_without_take_pnl = 117837534493793;
@@ -3084,7 +3095,8 @@ mod test {
             y1.as_u128().into(),
         )
         .unwrap();
-        println!("delta_x:{}, delta_y:{}", delta_x, delta_y);
+        assert_eq!(delta_x, 12_355_157_966);
+        assert_eq!(delta_y, 10_835_218_463_207_506_226);
     }
 
     #[test]
