@@ -319,4 +319,40 @@ impl Invokers {
             signers,
         )
     }
+
+    /// Issue an OpenBook `CloseOpenOrders` instruction, signed by the amm authority.
+    pub fn openbook_close_open_orders<'a>(
+        openbook_program: AccountInfo<'a>,
+        open_orders: AccountInfo<'a>,
+        authority: AccountInfo<'a>,
+        destination: AccountInfo<'a>,
+        market: AccountInfo<'a>,
+        amm_seed: &[u8],
+        nonce: u8,
+    ) -> Result<(), ProgramError> {
+        let authority_signature_seeds = [amm_seed, &[nonce]];
+        let signers = &[&authority_signature_seeds[..]];
+        let ix = Instruction {
+            program_id: *openbook_program.key,
+            accounts: vec![
+                AccountMeta::new(*open_orders.key, false),
+                AccountMeta::new_readonly(*authority.key, true),
+                AccountMeta::new(*destination.key, false),
+                AccountMeta::new_readonly(*market.key, false),
+            ],
+            // version 0, then MarketInstruction::CloseOpenOrders = 14 as u32 little endian
+            data: vec![0, 14, 0, 0, 0],
+        };
+        solana_program::program::invoke_signed(
+            &ix,
+            &[
+                open_orders,
+                authority,
+                destination,
+                market,
+                openbook_program,
+            ],
+            signers,
+        )
+    }
 }

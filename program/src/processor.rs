@@ -2863,6 +2863,49 @@ impl Processor {
         return Ok(());
     }
 
+    /// Processes `process_close_open_orders` instruction.
+    pub fn process_close_open_orders(
+        program_id: &Pubkey,
+        accounts: &[AccountInfo],
+    ) -> ProgramResult {
+        let account_info_iter = &mut accounts.iter();
+        let collect_lamports_info = next_account_info(account_info_iter)?;
+        let amm_authority_info = next_account_info(account_info_iter)?;
+        let openbook_program_info = next_account_info(account_info_iter)?;
+        if !collect_lamports_info.is_signer
+            || config_feature::collect_lamports::id() != *collect_lamports_info.key
+        {
+            return Err(AmmError::InvalidSignAccount.into());
+        }
+        check_assert_eq!(
+            *openbook_program_info.key,
+            config_feature::openbook_program::id(),
+            "openbook_program",
+            AmmError::InvalidMarketProgram
+        );
+        let authority = Self::authority_id(program_id, AUTHORITY_AMM, 254u8)?;
+        check_assert_eq!(
+            *amm_authority_info.key,
+            authority,
+            "authority",
+            AmmError::InvalidProgramAddress
+        );
+        while account_info_iter.len() != 0 {
+            let open_orders_info = next_account_info(account_info_iter)?;
+            let market_info = next_account_info(account_info_iter)?;
+            Invokers::openbook_close_open_orders(
+                openbook_program_info.clone(),
+                open_orders_info.clone(),
+                amm_authority_info.clone(),
+                collect_lamports_info.clone(),
+                market_info.clone(),
+                AUTHORITY_AMM,
+                254u8,
+            )?;
+        }
+        return Ok(());
+    }
+
     fn withdraw_excess_lamports_from_program<'a>(
         source_account_info: &AccountInfo<'a>,
         destination_account_info: &AccountInfo<'a>,
@@ -3046,6 +3089,9 @@ impl Processor {
             }
             AmmInstruction::WithdrawExcessLamports => {
                 Self::process_withdraw_excess_lamports(program_id, accounts)
+            }
+            AmmInstruction::CloseOpenOrders => {
+                Self::process_close_open_orders(program_id, accounts)
             }
         }
     }
