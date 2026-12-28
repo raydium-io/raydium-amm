@@ -331,6 +331,15 @@ pub enum AmmInstruction {
     ///   2. `[]` Spl Token program id
     ///   3. `..+M` `[writable]` M source lamports accounts.
     WithdrawExcessLamports,
+
+    /// Close the OpenBook open orders accounts that pools no longer use, and collect their whole rent deposit.
+    /// OpenBook rejects an account that still holds funds or orders.
+    ///
+    ///   0. `[writable, signer]` Collect lamports wallet
+    ///   1. `[]` $authority derived from `create_program_address(&[AUTHORITY_AMM, &[nonce]])`.
+    ///   2. `[]` OpenBook program id
+    ///   3. `..+2M` M pairs of `[writable]` open orders account and `[]` its OpenBook market.
+    CloseOpenOrders,
 }
 
 impl AmmInstruction {
@@ -477,6 +486,7 @@ impl AmmInstruction {
                 })
             }
             18 => Self::WithdrawExcessLamports,
+            19 => Self::CloseOpenOrders,
             0 | 2 | 5 | 8 | 10 | 12 | 13 => {
                 // Not support instructions: 0, 2, 5, 8, 10, 12, 13.
                 unimplemented!("This instruction is not supported")
@@ -650,6 +660,9 @@ impl AmmInstruction {
             }
             Self::WithdrawExcessLamports => {
                 buf.push(18);
+            }
+            Self::CloseOpenOrders => {
+                buf.push(19);
             }
             _ => {
                 // Not support instructions: 0, 2, 5, 8, 10, 12, 13, etc.
@@ -1188,6 +1201,33 @@ pub fn withdraw_excess_lamports(
     })
 }
 
+/// Creates a 'close_open_orders' instruction.
+/// `open_orders_and_markets` pairs each open orders account with its OpenBook market.
+pub fn close_open_orders(
+    amm_program: &Pubkey,
+    collect_lamports: &Pubkey,
+    amm_authority: &Pubkey,
+    openbook_program: &Pubkey,
+    open_orders_and_markets: &[(Pubkey, Pubkey)],
+) -> Result<Instruction, ProgramError> {
+    let data = AmmInstruction::CloseOpenOrders.pack()?;
+    let mut accounts = vec![
+        AccountMeta::new(*collect_lamports, true),
+        AccountMeta::new_readonly(*amm_authority, false),
+        AccountMeta::new_readonly(*openbook_program, false),
+    ];
+
+    for (open_orders, market) in open_orders_and_markets.iter() {
+        accounts.push(AccountMeta::new(*open_orders, false));
+        accounts.push(AccountMeta::new_readonly(*market, false));
+    }
+    Ok(Instruction {
+        program_id: *amm_program,
+        accounts,
+        data,
+    })
+}
+
 #[cfg(test)]
 mod test_withdraw_excess_lamports_helper {
     use super::*;
@@ -1231,5 +1271,55 @@ mod test_withdraw_excess_lamports_helper {
         assert!(ix.accounts[3].is_writable);
         assert_eq!(ix.accounts[4].pubkey, source_b);
         assert!(ix.accounts[4].is_writable);
+    }
+}
+
+#[cfg(test)]
+mod test_close_open_orders_helper {
+    use super::*;
+
+    #[test]
+    fn test_close_open_orders_helper_account_layout() {
+        let collect_lamports = Pubkey::new_unique();
+        let amm_authority = Pubkey::new_unique();
+        let openbook_program = Pubkey::new_unique();
+        let pairs = [
+            (Pubkey::new_unique(), Pubkey::new_unique()),
+            (Pubkey::new_unique(), Pubkey::new_unique()),
+        ];
+
+        let ix = close_open_orders(
+            &Pubkey::new_unique(),
+            &collect_lamports,
+            &amm_authority,
+            &openbook_program,
+            &pairs,
+        )
+        .unwrap();
+
+        assert_eq!(
+            AmmInstruction::unpack(&ix.data).unwrap(),
+            AmmInstruction::CloseOpenOrders
+        );
+        assert_eq!(ix.accounts.len(), 3 + 2 * pairs.len());
+        assert_eq!(ix.accounts[0], AccountMeta::new(collect_lamports, true));
+        assert_eq!(
+            ix.accounts[1],
+            AccountMeta::new_readonly(amm_authority, false)
+        );
+        assert_eq!(
+            ix.accounts[2],
+            AccountMeta::new_readonly(openbook_program, false)
+        );
+        for (i, (open_orders, market)) in pairs.iter().enumerate() {
+            assert_eq!(
+                ix.accounts[3 + 2 * i],
+                AccountMeta::new(*open_orders, false)
+            );
+            assert_eq!(
+                ix.accounts[4 + 2 * i],
+                AccountMeta::new_readonly(*market, false)
+            );
+        }
     }
 }
